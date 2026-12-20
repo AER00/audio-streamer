@@ -1,0 +1,116 @@
+diff --git a/src/playback.rs b/src/playback.rs
+index 90fc536..2a145e8 100644
+--- a/src/playback.rs
++++ b/src/playback.rs
+@@ -37,6 +37,10 @@ pub const QUEUE_CAPACITY: usize = 16384;
+ /// into a frenzy of splices.
+ const MIN_CORRECTION_INTERVAL: Duration = Duration::from_millis(100);
+ 
++/// The queue has to stay this starved before playback re-primes. A single dip
++/// is ordinary jitter; sustained starvation is a sender that went idle.
++const STARVE_AFTER: Duration = Duration::from_millis(60);
++
+ /// How far the queue may sit from its target before correcting (10 ms).
+ fn band(rate: usize) -> usize {
+     (10 * rate / 1000).max(1) * CHANNELS
+@@ -54,6 +58,10 @@ pub struct Jitter<S: Sample> {
+     last_correction: Instant,
+     started: bool,
+     pub corrections: u64,
++    /// Set while the queue is being rebuilt to `target` after a starvation.
++    repriming: bool,
++    /// When the queue first dropped below the low-water mark.
++    starved_at: Option<Instant>,
+ }
+ 
+ impl<S: Sample> Jitter<S> {
+@@ -72,6 +80,8 @@ impl<S: Sample> Jitter<S> {
+                 .unwrap_or_else(Instant::now),
+             started: false,
+             corrections: 0,
++            repriming: false,
++            starved_at: None,
+         }
+     }
+ 
+@@ -79,6 +89,12 @@ impl<S: Sample> Jitter<S> {
+     /// starts, an empty queue is filled with silence instead.
+     pub fn set_started(&mut self, started: bool) {
+         self.started = started;
++
++        if !started {
++            // An XRUN forces a normal re-fill, so drop any partial re-prime.
++            self.repriming = false;
++            self.starved_at = None;
++        }
+     }
+ 
+     fn recv_frame(receiver: &Receiver<S>) -> anyhow::Result<[S; CHANNELS]> {
+@@ -97,9 +113,40 @@ impl<S: Sample> Jitter<S> {
+             return Ok(pending);
+         }
+ 
++        // A sender that went idle drains the queue. Playing whatever trickles
++        // back in leaves the buffer at roughly one packet of depth forever,
++        // because consuming at real time never lets it grow again. Emit
++        // silence and let the queue rebuild to `target` before consuming.
++        if self.repriming {
++            if receiver.len() >= self.target {
++                self.repriming = false;
++                self.last_correction = Instant::now();
++            } else {
++                return Ok([S::zero(); CHANNELS]);
++            }
++        }
++
+         let queued = receiver.len();
+         let can_correct = self.started && self.last_correction.elapsed() >= MIN_CORRECTION_INTERVAL;
+ 
++        // Track sustained starvation. One dip is ordinary jitter; the insert
++        // correction below adds a single frame per 100 ms, which is nowhere
++        // near enough to recover from a sender that stopped sending.
++        if self.started {
++            if queued < self.band.max(CHANNELS) {
++                let since = *self.starved_at.get_or_insert_with(Instant::now);
++
++                if since.elapsed() >= STARVE_AFTER {
++                    self.repriming = true;
++                    self.starved_at = None;
++                    self.held = [S::zero(); CHANNELS];
++                    return Ok([S::zero(); CHANNELS]);
++                }
++            } else {
++                self.starved_at = None;
++            }
++        }
++
+         if can_correct && queued > self.target + self.band && queued >= 2 * CHANNELS {
+             // Too much latency: consume two frames and emit their blend, so
+             // one frame is removed with a one-frame crossfade.
+@@ -269,4 +316,26 @@ mod tests {
+         assert_eq!(jitter.next_frame(&rx).unwrap(), [0, 1]);
+         assert_eq!(jitter.corrections, 0);
+     }
++
++    #[test]
++    fn reprimes_after_a_sender_pause() {
++        let (tx, rx) = bounded::<i32>(QUEUE_CAPACITY);
++        let mut jitter = Jitter::new(48_000, 40);
++        jitter.set_started(true);
++
++        // The sender goes idle long enough to count as starved.
++        assert_eq!(jitter.next_frame(&rx).unwrap(), [0, 0]);
++        std::thread::sleep(STARVE_AFTER + Duration::from_millis(20));
++        assert_eq!(jitter.next_frame(&rx).unwrap(), [0, 0]);
++
++        // The sender comes back. Playback must not consume until the target
++        // depth is restored, or the buffer stays at one packet of depth.
++        let target_samples = 40 * 48 * CHANNELS;
++        for i in 0..target_samples {
++            tx.send(i as i32).unwrap();
++        }
++
++        assert_eq!(jitter.next_frame(&rx).unwrap(), [0, 1]);
++        assert_eq!(rx.len(), target_samples - CHANNELS);
++    }
+ }

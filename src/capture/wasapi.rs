@@ -6,10 +6,28 @@ use crate::Args;
 use std::collections::VecDeque;
 use std::error;
 use std::net::UdpSocket;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wasapi::*;
 
 type Res<T> = Result<T, Box<dyn error::Error>>;
+
+/// Windows loopback capture only produces packets while the render endpoint
+/// has something to render. Once that stops (the host pauses its audio) the
+/// sender goes quiet, the receiver's jitter buffer drains to zero, and it can
+/// never refill because the playback clock keeps consuming at real time.
+/// Emit silence after this long without a packet so the stream stays alive.
+const IDLE_FILL_AFTER: Duration = Duration::from_millis(30);
+
+/// Upper bound on the silence emitted in a single wake, so a long stall (or a
+/// process freeze) cannot turn into a burst.
+const IDLE_FILL_MAX: Duration = Duration::from_millis(40);
+
+/// Audio covered by one PCM silence packet.
+const IDLE_CHUNK: Duration = Duration::from_millis(10);
+
+/// Event wait when capture is idle. Also the granularity at which the silence
+/// filler runs, so it must stay well below `IDLE_FILL_AFTER`.
+const IDLE_WAIT_MS: u32 = 10;
 
 /// wasapi errors are `Box<dyn Error>` (not `Send + Sync`), so they cannot
 /// `?` into anyhow directly.
@@ -60,6 +78,20 @@ fn capture_loop(
     let mut seq: u32 = 0;
     let mut last_config = Instant::now();
 
+    // Opus packets are whole 20 ms frames, PCM silence is emitted in 10 ms
+    // chunks. Both are sized from `rate`, which is the capture rate.
+    let idle_chunk = if codec == CODEC_OPUS {
+        Duration::from_millis(20)
+    } else {
+        IDLE_CHUNK
+    };
+    let idle_frames = rate * idle_chunk.as_millis() as usize / 1000;
+    let idle_bytes = idle_frames * (bits / 8) * 2;
+    #[cfg(feature = "opus")]
+    let idle_pcm = vec![0i16; idle_frames * 2];
+
+    let mut last_send = Instant::now();
+
     audio_client.start_stream()?;
 
     let mut silence;
@@ -82,11 +114,13 @@ fn capture_loop(
 
                     if silence {
                         send_silence(sender, &mut buf, seq, payload)?;
+                        last_send = Instant::now();
                         continue;
                     }
 
                     write_header(&mut buf, DATA_SOUND, seq);
                     sender.send(&buf[..size])?;
+                    last_send = Instant::now();
                 }
             }
             #[cfg(feature = "opus")]
@@ -101,6 +135,7 @@ fn capture_loop(
                 }
 
                 encoder.push_bytes(&bytes, sender, &mut seq, &mut buf)?;
+                last_send = Instant::now();
             }
         }
 
@@ -109,14 +144,38 @@ fn capture_loop(
             last_config = Instant::now();
         }
 
-        render_client.read_from_device_to_deque(blockalign as usize, &mut sample_queue)?;
-        if h_event.wait_for_event(600000).is_err() {
-            eprintln!("timeout error, stopping capture");
-            audio_client.stop_stream()?;
-            break;
+        // The host stopped rendering, so loopback capture has nothing to give
+        // us. Without a packet stream the receiver drains its jitter buffer and
+        // then stutters for as long as the session lasts, so keep the stream
+        // alive with silence at the capture rate.
+        let now = Instant::now();
+        let idle = now.saturating_duration_since(last_send);
+        if idle >= IDLE_FILL_AFTER && sample_queue.is_empty() {
+            let mut left = idle.min(IDLE_FILL_MAX);
+
+            while left >= idle_chunk {
+                match output {
+                    Output::Pcm => {
+                        seq = seq.wrapping_add(1);
+                        send_silence(sender, &mut buf, seq, idle_bytes)?;
+                    }
+                    #[cfg(feature = "opus")]
+                    Output::Opus(encoder) => {
+                        encoder.push(&idle_pcm, sender, &mut seq, &mut buf)?;
+                    }
+                }
+                left -= idle_chunk;
+            }
+
+            last_send = now;
         }
+
+        render_client.read_from_device_to_deque(blockalign as usize, &mut sample_queue)?;
+
+        // A timeout only means the endpoint is idle; the filler above keeps the
+        // session alive, so a quiet device must not stop capture.
+        let _ = h_event.wait_for_event(IDLE_WAIT_MS);
     }
-    Ok(())
 }
 
 pub fn stream(socket: UdpSocket, args: &Args) -> anyhow::Result<()> {
